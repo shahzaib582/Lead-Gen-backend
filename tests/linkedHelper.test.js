@@ -16,14 +16,46 @@ it('Linked Helper rejects unsafe webhook destinations and profile URLs', () => {
   for (const url of [
     'https://linkedin.com.evil.test/in/person',
     'https://linkedin.com/company/test',
-    'http://linkedin.com/in/person',
+    'http://linkedin.com:8080/in/person',
+    'ftp://linkedin.com/in/person',
   ]) {
     assert.throws(() => client.profileUrl(url));
   }
   assert.equal(
+    client.validateWebhook('https://webhooks.us1.cdb.linkedhelper.io/webhooks/handle?token=test'),
+    'https://webhooks.us1.cdb.linkedhelper.io/webhooks/handle?token=test'
+  );
+  // Stored lead data mostly uses http:// links; they are upgraded, never sent as http.
+  assert.equal(
+    client.profileUrl('http://www.linkedin.com/in/person'),
+    'https://www.linkedin.com/in/person/'
+  );
+  assert.equal(
     client.profileUrl('https://linkedin.com/in/person/?tracking=1'),
     'https://www.linkedin.com/in/person/'
   );
+  assert.equal(
+    client.profileUrl(
+      'https://www.linkedin.com/sales/lead/ACwAAAZXyZABcD1234567890abcdef,NAME_SEARCH,abcd1234?trk=1'
+    ),
+    'https://www.linkedin.com/sales/lead/ACwAAAZXyZABcD1234567890abcdef,NAME_SEARCH,abcd1234'
+  );
+});
+it('Linked Helper supports configurable LINKED_HELPER_ALLOWED_HOSTS while blocking unsafe hosts', () => {
+  const before = process.env.LINKED_HELPER_ALLOWED_HOSTS;
+  process.env.LINKED_HELPER_ALLOWED_HOSTS = 'linkedhelper.com, lh2.io, localhost, 127.0.0.1';
+  try {
+    assert.equal(
+      client.validateWebhook('https://hooks.lh2.io/secret'),
+      'https://hooks.lh2.io/secret'
+    );
+    assert.throws(() => client.validateWebhook('https://localhost/secret'));
+    assert.throws(() => client.validateWebhook('https://127.0.0.1/secret'));
+    assert.throws(() => client.validateWebhook('https://lh2.io.evil.test/secret'));
+  } finally {
+    if (before === undefined) delete process.env.LINKED_HELPER_ALLOWED_HOSTS;
+    else process.env.LINKED_HELPER_ALLOWED_HOSTS = before;
+  }
 });
 it('Linked Helper encrypts credentials and detects tampering', () => {
   const before = process.env.LINKED_HELPER_ENCRYPTION_KEY;
@@ -80,7 +112,6 @@ it('Linked Helper never retries network errors or server failures', async () => 
   assert.deepEqual(result, { status: 'uncertain', http_status: null });
   for (const [status, expected] of [
     [400, 'rejected'],
-    [429, 'rejected'],
     [408, 'uncertain'],
     [500, 'uncertain'],
   ]) {
@@ -92,15 +123,35 @@ it('Linked Helper never retries network errors or server failures', async () => 
     );
     assert.equal(outcome.status, expected);
   }
+  const rateLimited = await client.enroll(
+    'https://hooks.linkedhelper.com/test',
+    'profile',
+    null,
+    async () => ({
+      ok: false,
+      status: 429,
+      headers: { get: (h) => (h === 'retry-after' ? '45' : null) },
+    })
+  );
+  assert.deepEqual(rateLimited, {
+    status: 'rejected',
+    http_status: 429,
+    rate_limited: true,
+    retry_after_seconds: 45,
+  });
 });
 function serviceStub({
   duplicate = false,
   ownerMissing = false,
   updateFails = false,
   mixed = false,
+  twoValid = false,
   reclaimable = false,
+  enrollOutcome = null,
+  mailTemplate = 'Subject: Quick idea\n\nHi Jane,\n\nEmail body.\n\nBest,\n[Your Name]',
 } = {}) {
   let retryAvailable = reclaimable;
+  const sent = [];
   let sends = 0;
   let claims = 0;
   const database = {
@@ -134,18 +185,28 @@ function serviceStub({
         },
         then(resolve, reject) {
           let value;
-          if (table === 'campaigns') value = { data: ownerMissing ? null : { id: 'c' } };
+          if (table === 'campaigns')
+            value = { data: ownerMissing ? null : { id: 'c', sender_display_name: 'Sam' } };
+          if (table === 'users') value = { data: { name: 'Account Owner' } };
           if (table === 'linked_helper_campaigns')
             value = { data: { webhook_encrypted: 'encrypted' } };
           if (table === 'campaign_leads')
             value = {
               data: [
-                { id: 'lead', lead_data_id: '42' },
-                ...(mixed ? [{ id: 'bad', lead_data_id: '43' }] : []),
+                { id: 'lead', lead_data_id: '42', mail_template: mailTemplate },
+                ...(mixed ? [{ id: 'bad', lead_data_id: '43', mail_template: mailTemplate }] : []),
+                ...(twoValid
+                  ? [{ id: 'lead2', lead_data_id: '44', mail_template: mailTemplate }]
+                  : []),
               ],
             };
           if (table === 'leads_data')
-            value = { data: [{ id: '42', linkedin: 'https://linkedin.com/in/test/' }] };
+            value = {
+              data: [
+                { id: '42', linkedin: 'https://linkedin.com/in/test/' },
+                ...(twoValid ? [{ id: '44', linkedin: 'https://linkedin.com/in/test-two/' }] : []),
+              ],
+            };
           if (table === 'linked_helper_enrollments' && operation === 'insert') {
             claims++;
             value = duplicate ? { error: { code: '23505' } } : { data: { id: 'claim' } };
@@ -170,13 +231,14 @@ function serviceStub({
     './linkedHelperClient': {
       ...client,
       decrypt: () => 'https://hooks.linkedhelper.com/test',
-      enroll: async () => {
+      enroll: async (webhook, profile, message) => {
         sends++;
-        return { status: 'accepted', http_status: 200 };
+        sent.push(message);
+        return enrollOutcome || { status: 'accepted', http_status: 200 };
       },
     },
   });
-  return { service, sends: () => sends, claims: () => claims };
+  return { service, sends: () => sends, claims: () => claims, sent: () => sent };
 }
 it('Linked Helper ownership denial prevents claims and external requests', async () => {
   const stub = serviceStub({ ownerMissing: true });
@@ -202,14 +264,33 @@ it('Linked Helper validates all requested lead ownership before contacting provi
   assert.equal(stub.claims(), 0);
   assert.equal(stub.sends(), 0);
 });
-it('Linked Helper keeps a durable claim when status persistence fails after provider acceptance', async () => {
+it('Linked Helper keeps a durable claim and returns uncertain when status persistence fails', async () => {
   const stub = serviceStub({ updateFails: true });
-  await assert.rejects(
-    stub.service.enrollLeads('u', 'c', [{ campaign_lead_id: 'lead' }]),
-    /storage/
-  );
+  const response = await stub.service.enrollLeads('u', 'c', [{ campaign_lead_id: 'lead' }]);
+  assert.equal(response.results[0].status, 'uncertain');
   assert.equal(stub.claims(), 1);
   assert.equal(stub.sends(), 1);
+});
+it('Linked Helper stops batch on HTTP 429 without claiming remaining leads', async () => {
+  const stub = serviceStub({
+    twoValid: true,
+    enrollOutcome: {
+      status: 'rejected',
+      http_status: 429,
+      rate_limited: true,
+      retry_after_seconds: 30,
+    },
+  });
+  const response = await stub.service.enrollLeads('u', 'c', [
+    { campaign_lead_id: 'lead' },
+    { campaign_lead_id: 'lead2' },
+  ]);
+  assert.equal(stub.claims(), 1);
+  assert.equal(stub.sends(), 1);
+  assert.equal(response.results[0].status, 'rate_limited');
+  assert.equal(response.results[0].retry_after_seconds, 30);
+  assert.equal(response.results[1].status, 'rate_limited');
+  assert.equal(response.results[1].retry_after_seconds, 30);
 });
 it('Linked Helper successful enrollment returns enrollment status without modifying email state', async () => {
   const stub = serviceStub();
@@ -300,4 +381,128 @@ it('Linked Helper never submits the same profile twice within one explicit retry
   const response = await stub.service.enrollLeads('u', 'c', [input, input]);
   assert.equal(stub.sends(), 1);
   assert.equal(response.results[1].status, 'already_submitted');
+});
+it('Linked Helper leadStatuses returns per-lead status and cross-campaign enrollment flag', async () => {
+  const database = {
+    from(table) {
+      let inField = null;
+      const q = {
+        select() {
+          return q;
+        },
+        eq() {
+          return q;
+        },
+        in(field) {
+          inField = field;
+          return q;
+        },
+        single() {
+          return q;
+        },
+        then(resolve, reject) {
+          let value;
+          if (table === 'campaigns') value = { data: { id: 'c' } };
+          if (table === 'campaign_leads') {
+            value = {
+              data: [
+                { id: 'lead-1', lead_data_id: '42' },
+                { id: 'lead-2', lead_data_id: '43' },
+              ],
+            };
+          }
+          if (table === 'leads_data') {
+            value = {
+              data: [
+                { id: '42', linkedin: 'https://linkedin.com/in/alice/' },
+                { id: '43', linkedin: 'https://linkedin.com/in/bob/' },
+              ],
+            };
+          }
+          if (table === 'linked_helper_enrollments' && inField === 'campaign_lead_id') {
+            value = {
+              data: [
+                {
+                  campaign_id: 'c',
+                  campaign_lead_id: 'lead-1',
+                  profile_url: 'https://www.linkedin.com/in/alice/',
+                  status: 'rejected',
+                  http_status: 400,
+                },
+              ],
+            };
+          }
+          if (table === 'linked_helper_enrollments' && inField === 'profile_url') {
+            value = {
+              data: [
+                {
+                  campaign_id: 'c',
+                  campaign_lead_id: 'lead-1',
+                  profile_url: 'https://www.linkedin.com/in/alice/',
+                  status: 'rejected',
+                  http_status: 400,
+                },
+                {
+                  campaign_id: 'other-campaign',
+                  campaign_lead_id: 'other-lead',
+                  profile_url: 'https://www.linkedin.com/in/bob/',
+                  status: 'accepted',
+                  http_status: 200,
+                },
+              ],
+            };
+          }
+          return Promise.resolve(value).then(resolve, reject);
+        },
+      };
+      return q;
+    },
+  };
+  const service = loadService('src/services/linkedHelperService.js', {
+    '../config/supabase': database,
+    './linkedHelperClient': client,
+  });
+  const result = await service.leadStatuses('u', 'c', ['lead-1', 'lead-2']);
+  assert.deepEqual(result, {
+    statuses: {
+      'lead-1': { status: 'rejected', http_status: 400, enrolled_in_other_campaign: false },
+      'lead-2': { status: null, http_status: null, enrolled_in_other_campaign: true },
+    },
+  });
+});
+it('Linked Helper sends the lead email body as the message when none is written', async () => {
+  const stub = serviceStub();
+  const result = await stub.service.enrollLeads('u', 'c', [{ campaign_lead_id: 'lead' }]);
+  assert.equal(result.results[0].status, 'accepted');
+  // Same format as the outgoing email: subject line dropped, sender placeholder resolved, and
+  // no duplicate signature because the body already ends with the sender name.
+  assert.deepEqual(stub.sent(), ['Hi Jane,\n\nEmail body.\n\nBest,\nSam']);
+});
+it('Linked Helper prefers a written message over the lead email body', async () => {
+  const stub = serviceStub();
+  await stub.service.enrollLeads('u', 'c', [{ campaign_lead_id: 'lead', message: ' Custom hi ' }]);
+  assert.deepEqual(stub.sent(), ['Custom hi']);
+});
+it('Linked Helper skips a lead with no message and no email without claiming or sending', async () => {
+  const stub = serviceStub({ mailTemplate: null });
+  const result = await stub.service.enrollLeads('u', 'c', [{ campaign_lead_id: 'lead' }]);
+  assert.equal(result.results[0].status, 'missing_message');
+  assert.equal(stub.claims(), 0);
+  assert.equal(stub.sends(), 0);
+});
+it('Linked Helper message from email handles missing subject, blank input and length cap', () => {
+  assert.equal(client.messageFromMailTemplate('Just a body'), 'Just a body');
+  // The email signature block is appended exactly as the mailer does.
+  assert.equal(
+    client.messageFromMailTemplate('Subject: Hi\n\nHi Jane,\n\nBody.', {
+      sender_display_name: 'Sam',
+      sender_address: '1 Main St',
+      sender_phone: '+15550001111',
+    }),
+    'Hi Jane,\n\nBody.\n\n--\nSam\n1 Main St\n+15550001111'
+  );
+  assert.equal(client.messageFromMailTemplate('Subject: Only a subject'), '');
+  assert.equal(client.messageFromMailTemplate('   '), '');
+  assert.equal(client.messageFromMailTemplate(null), '');
+  assert.equal(client.messageFromMailTemplate(`Subject: x\n\n${'a'.repeat(9000)}`).length, 8000);
 });

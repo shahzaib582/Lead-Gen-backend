@@ -1,5 +1,11 @@
 const crypto = require('node:crypto');
+const net = require('node:net');
 const AppError = require('../utils/AppError');
+const { parseMailTemplate } = require('../utils/parseMailTemplate');
+const { finalizeOutboundBody } = require('../utils/senderSignature');
+
+const MAX_MESSAGE_LENGTH = 8000;
+const DEFAULT_ALLOWED_HOSTS = ['linkedhelper.com', 'linkedhelper.io'];
 
 function key() {
   const value = process.env.LINKED_HELPER_ENCRYPTION_KEY || '';
@@ -8,23 +14,48 @@ function key() {
   }
   return Buffer.from(value, 'hex');
 }
+function allowedWebhookHosts() {
+  const raw = String(process.env.LINKED_HELPER_ALLOWED_HOSTS || '').trim();
+  if (!raw) return DEFAULT_ALLOWED_HOSTS;
+  const hosts = raw
+    .split(',')
+    .map((entry) =>
+      entry
+        .trim()
+        .toLowerCase()
+        .replace(/^\.+|\.+$/g, '')
+    )
+    .filter(
+      (host) =>
+        host &&
+        host !== 'localhost' &&
+        host.includes('.') &&
+        !net.isIP(host) &&
+        /^[a-z0-9.-]+$/.test(host)
+    );
+  return hosts.length ? hosts : DEFAULT_ALLOWED_HOSTS;
+}
 function validateWebhook(value) {
   let url;
   try {
-    url = new URL(value);
+    url = new URL(typeof value === 'string' ? value.trim() : '');
   } catch {
     throw new AppError('Invalid Linked Helper webhook URL.', 400);
   }
+  const hostname = url.hostname.toLowerCase();
+  const allowed = allowedWebhookHosts();
   if (
     url.protocol !== 'https:' ||
     url.username ||
     url.password ||
     url.port ||
     url.hash ||
-    !(url.hostname === 'linkedhelper.com' || url.hostname.endsWith('.linkedhelper.com'))
+    hostname === 'localhost' ||
+    net.isIP(hostname) ||
+    !allowed.some((host) => hostname === host || hostname.endsWith(`.${host}`))
   ) {
     throw new AppError(
-      'Webhook must use HTTPS on linkedhelper.com without credentials or a custom port.',
+      `Webhook must use HTTPS on an allowed Linked Helper domain (${allowed.join(', ')}) without credentials or a custom port.`,
       400
     );
   }
@@ -45,21 +76,51 @@ function decrypt(value) {
 function profileUrl(value) {
   let url;
   try {
-    url = new URL(value);
+    url = new URL(typeof value === 'string' ? value.trim() : '');
   } catch {
     throw new AppError('Lead needs a valid LinkedIn profile URL.', 400);
   }
+  const hostname = url.hostname.toLowerCase();
+  // Lead data commonly stores http:// profile links; the result is always rebuilt as https.
+  if (url.protocol === 'http:' && !url.port) url.protocol = 'https:';
+  const isStandard = /^\/in\/[^/]+\/?$/.test(url.pathname);
+  const isSalesNav = /^\/sales\/(?:lead|people)\/[^/]+\/?$/.test(url.pathname);
   if (
     url.protocol !== 'https:' ||
-    !['linkedin.com', 'www.linkedin.com'].includes(url.hostname) ||
+    !['linkedin.com', 'www.linkedin.com'].includes(hostname) ||
     url.username ||
     url.password ||
     url.port ||
-    !/^\/in\/[^/]+\/?$/.test(url.pathname)
+    (!isStandard && !isSalesNav)
   ) {
-    throw new AppError('Lead needs an HTTPS linkedin.com/in/ profile URL.', 400);
+    throw new AppError('Lead needs a linkedin.com/in/ or Sales Navigator profile URL.', 400);
   }
-  return `https://www.linkedin.com${url.pathname.replace(/\/$/, '')}/`;
+  const cleanedPath = url.pathname.replace(/\/$/, '');
+  return isStandard
+    ? `https://www.linkedin.com${cleanedPath}/`
+    : `https://www.linkedin.com${cleanedPath}`;
+}
+// LinkedIn message in the same format as the lead's outgoing email (including user edits): the
+// body exactly as the mailer finalizes it, signature block included, minus the "Subject:" line.
+function messageFromMailTemplate(template, sender = {}) {
+  if (typeof template !== 'string' || !template.trim()) return '';
+  const { body } = parseMailTemplate(template);
+  if (!body) return '';
+  return finalizeOutboundBody(body, sender).trim().slice(0, MAX_MESSAGE_LENGTH).trim();
+}
+function parseRetryAfterSeconds(headers) {
+  const raw = headers?.get?.('retry-after');
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Math.max(0, Number.parseInt(trimmed, 10)), 86400);
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isNaN(timestamp)) {
+    const diffSeconds = Math.ceil((timestamp - Date.now()) / 1000);
+    return diffSeconds > 0 ? Math.min(diffSeconds, 86400) : 0;
+  }
+  return null;
 }
 async function enroll(webhook, profile, message, fetchImpl = fetch) {
   const customFields = [{ key: 'cs_source', value: 'lead-gen' }];
@@ -75,6 +136,14 @@ async function enroll(webhook, profile, message, fetchImpl = fetch) {
     // Never persist provider response bodies: they can contain credentials or personal data.
     await response.body?.cancel();
     if (response.ok) return { status: 'accepted', http_status: response.status };
+    if (response.status === 429) {
+      return {
+        status: 'rejected',
+        http_status: 429,
+        rate_limited: true,
+        retry_after_seconds: parseRetryAfterSeconds(response.headers),
+      };
+    }
     return {
       status:
         response.status >= 400 && response.status < 500 && response.status !== 408
@@ -87,4 +156,12 @@ async function enroll(webhook, profile, message, fetchImpl = fetch) {
     return { status: 'uncertain', http_status: null };
   }
 }
-module.exports = { validateWebhook, encrypt, decrypt, profileUrl, enroll };
+module.exports = {
+  allowedWebhookHosts,
+  validateWebhook,
+  encrypt,
+  decrypt,
+  profileUrl,
+  messageFromMailTemplate,
+  enroll,
+};
