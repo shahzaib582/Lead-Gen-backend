@@ -108,6 +108,11 @@ function messageFromMailTemplate(template, sender = {}) {
   if (!body) return '';
   return finalizeOutboundBody(body, sender).trim().slice(0, MAX_MESSAGE_LENGTH).trim();
 }
+// Per-lead subject line (from the mail template's "Subject:" line), for the InMail action: {cs_subject}.
+function subjectFromMailTemplate(template) {
+  if (typeof template !== 'string' || !template.trim()) return '';
+  return parseMailTemplate(template).subject || '';
+}
 function parseRetryAfterSeconds(headers) {
   const raw = headers?.get?.('retry-after');
   if (!raw) return null;
@@ -122,9 +127,14 @@ function parseRetryAfterSeconds(headers) {
   }
   return null;
 }
-async function enroll(webhook, profile, message, fetchImpl = fetch) {
+async function enroll(webhook, profile, message, fetchImpl = fetch, extras = {}) {
   const customFields = [{ key: 'cs_source', value: 'lead-gen' }];
   if (message) customFields.push({ key: 'cs_message', value: message });
+  // Optional per-lead fields consumed by LH action templates: {cs_subject} (InMail), {cs_followup}.
+  if (extras && extras.subject)
+    customFields.push({ key: 'cs_subject', value: String(extras.subject).slice(0, 255) });
+  if (extras && extras.followup)
+    customFields.push({ key: 'cs_followup', value: String(extras.followup).slice(0, MAX_MESSAGE_LENGTH) });
   try {
     const response = await fetchImpl(validateWebhook(webhook), {
       method: 'POST',
@@ -163,5 +173,6 @@ module.exports = {
   decrypt,
   profileUrl,
   messageFromMailTemplate,
+  subjectFromMailTemplate,
   enroll,
 };

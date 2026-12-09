@@ -19,12 +19,14 @@ let mailTemplateWorker;
 let campaignMailWorker;
 let followUpSchedulerWorker;
 let leadPipelineWorker;
+let linkedHelperEnrollWorker;
 
 if (shouldRunWorkersInWeb()) {
   mailTemplateWorker = require('./workers/mailTemplateWorker');
   campaignMailWorker = require('./workers/campaignMailWorker');
   followUpSchedulerWorker = require('./workers/followUpSchedulerWorker');
   leadPipelineWorker = require('./workers/leadPipelineWorker');
+  linkedHelperEnrollWorker = require('./workers/linkedHelperEnrollWorker');
 }
 
 const server = app.listen(PORT, () => {
@@ -45,6 +47,11 @@ const server = app.listen(PORT, () => {
     leadPipelineWorker.start().catch((err) => {
       logger.error('Failed to start lead pipeline cron', { error: err.message });
     });
+    if (linkedHelperEnrollWorker) {
+      linkedHelperEnrollWorker.start().catch((err) => {
+        logger.error('Failed to start Linked Helper enroll scheduler', { error: err.message });
+      });
+    }
     logger.info('BullMQ workers started in web process (RUN_WORKERS_IN_WEB or non-production)');
   } else {
     logger.info('BullMQ workers not started in web process — use dedicated worker dynos');
@@ -67,6 +74,9 @@ async function shutdown() {
     }
     if (leadPipelineWorker?.worker) {
       await leadPipelineWorker.worker.close();
+    }
+    if (linkedHelperEnrollWorker?.worker) {
+      await linkedHelperEnrollWorker.worker.close();
     }
     process.exit(0);
   });

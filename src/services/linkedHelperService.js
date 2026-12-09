@@ -99,8 +99,9 @@ async function enrollLeads(userId, campaignId, leads) {
     const message =
       String(lead.message ?? '').trim() ||
       client.messageFromMailTemplate(row.mail_template, sender);
+    const subject = client.subjectFromMailTemplate(row.mail_template);
     try {
-      return { ...lead, message, profile_url: client.profileUrl(profile?.linkedin) };
+      return { ...lead, message, subject, profile_url: client.profileUrl(profile?.linkedin) };
     } catch (err) {
       if (err.statusCode !== 400) throw err;
       return { ...lead, invalid: true };
@@ -183,7 +184,9 @@ async function enrollLeads(userId, campaignId, leads) {
       continue;
     }
     check(claimError);
-    const outcome = await client.enroll(webhook, lead.profile_url, lead.message);
+    const outcome = await client.enroll(webhook, lead.profile_url, lead.message, undefined, {
+      subject: lead.subject,
+    });
     const { error: updateError } = await db
       .from('linked_helper_enrollments')
       .update({
