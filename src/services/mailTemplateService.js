@@ -1,4 +1,3 @@
-const OpenAI = require('openai');
 const supabase = require('../config/supabase');
 const AppError = require('../utils/AppError');
 const { formatMailTemplateSamplesForPrompt } = require('../utils/mailTemplateSamples');
@@ -8,7 +7,8 @@ const { maybeKickoffCampaignMailChain } = require('./campaignMailKickoffService'
 const { parseLeadDataId } = require('../utils/leadDataId');
 const logger = require('../utils/logger');
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// Provider-agnostic: routes to OpenAI or Anthropic (Claude) based on the configured key.
+const openai = require('./aiChatClient');
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

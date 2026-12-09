@@ -28,7 +28,19 @@ const WEB_KEYS = [
   'BREVO_SENDER_EMAIL',
 ];
 
-const WORKER_MAIL_TEMPLATE_KEYS = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'OPENAI_API_KEY'];
+const WORKER_MAIL_TEMPLATE_KEYS = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'];
+
+// Accepts either an OpenAI key (sk-… / sk-proj-…) or an Anthropic key (sk-ant-…, in
+// ANTHROPIC_API_KEY or pasted into the OPENAI_API_KEY slot). See services/aiChatClient.js.
+function assertAiKey(label) {
+  const openaiKey = String(process.env.OPENAI_API_KEY || '').trim();
+  const anthropicKey = String(process.env.ANTHROPIC_API_KEY || '').trim();
+  if (!openaiKey && !anthropicKey) {
+    throw new Error(
+      `Missing required environment variables (${label}): OPENAI_API_KEY or ANTHROPIC_API_KEY`
+    );
+  }
+}
 
 const WORKER_CAMPAIGN_MAIL_KEYS = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY'];
 
@@ -44,6 +56,7 @@ function assertWebEnv() {
 
 function assertWorkerMailTemplateEnv() {
   assertKeys(WORKER_MAIL_TEMPLATE_KEYS, 'mail-template-worker');
+  assertAiKey('mail-template-worker');
   assertRedis();
 }
 

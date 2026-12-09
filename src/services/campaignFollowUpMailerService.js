@@ -1,5 +1,4 @@
 const { deliverOnce } = require('./outboundDeliveryService');
-const OpenAI = require('openai');
 const supabase = require('../config/supabase');
 const { sendCustomEmail } = require('./emailService');
 const googleAuthService = require('./googleAuthService');
@@ -16,7 +15,8 @@ const { safeThreadHasLeadReply, safeFetchThreadBodies } = require('./gmailThread
 const { maybeCreateThankYouDraft } = require('./thankYouDraftService');
 const { buildReplySubject } = require('../utils/gmailThread');
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// Provider-agnostic: routes to OpenAI or Anthropic (Claude) based on the configured key.
+const openai = require('./aiChatClient');
 
 const FOLLOW_UP_SYSTEM_PROMPT = `
 You are an expert outbound sales email assistant.
