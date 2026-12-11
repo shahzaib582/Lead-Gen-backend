@@ -1,10 +1,17 @@
 # Dependencies
 node_modules/
 
+# Local collector output (scraped data — never commit)
+local-data/
+
 # Environment and secrets
 .env
 .env.*
 !.env.example
+
+# Supabase CLI local state (never commit — contains local env/link)
+supabase/.env.local
+supabase/.temp/
 
 # Logs and runtime
 logs/

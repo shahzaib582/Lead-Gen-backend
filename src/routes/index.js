@@ -24,5 +24,6 @@ router.use('/user', userRoutes);
 router.use('/meetings', meetingsRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/billing', billingRoutes);
+router.use('/collectors', require('./collectorRoutes'));
 
 module.exports = router;

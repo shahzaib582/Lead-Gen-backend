@@ -909,7 +909,7 @@ paths:
                 success: true
                 message: Account created. Check your email for your 6-digit verification code.
                 data:
-                  email: hamzaansari6060@gmail.com
+                  email: user@example.com
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
         '409':
@@ -958,7 +958,7 @@ paths:
                   refreshToken: a1b2c3d4e5f678901234567890abcdef0123456789abcdef0123456789abcd
                   user:
                     id: 11111111-2222-3333-4444-555555555555
-                    email: hamzaansari6060@gmail.com
+                    email: user@example.com
                     isVerified: true
                     createdAt: '2026-05-04T11:44:20.112293+00:00'
                     role: user
@@ -1006,7 +1006,7 @@ paths:
                   type: string
                   description: Non-empty string (no strength check on login).
             example:
-              email: hamzaansari6060@gmail.com
+              email: user@example.com
               password: SecureP@ss1
       responses:
         '200':
@@ -1023,7 +1023,7 @@ paths:
                   refreshToken: a1b2c3d4e5f678901234567890abcdef0123456789abcdef0123456789abcd
                   user:
                     id: 11111111-2222-3333-4444-555555555555
-                    email: hamzaansari6060@gmail.com
+                    email: user@example.com
                     isVerified: true
                     createdAt: '2026-05-04T11:44:20.112293+00:00'
                     role: user
@@ -4037,12 +4037,16 @@ paths:
                           default: false,
                           description: Explicitly retry only a previously rejected enrollment,
                         }
-                      message: { type: string, minLength: 1, maxLength: 8000 }
+                      message:
+                        {
+                          type: string,
+                          minLength: 1,
+                          maxLength: 8000,
+                          description: Sent as cs_message. Defaults to the body of the lead's email (mail_template) when omitted,
+                        }
       responses:
         '200':
-          description: Per-lead results in data.results; accepted, rejected, invalid, uncertain or already_submitted. Invalid profiles are isolated per lead. Inspect each result. No automatic retries.
-        '400':
-          description: Invalid LinkedIn profile URL
+          description: Per-lead results in data.results; accepted, rejected, invalid, missing_message, rate_limited, uncertain or already_submitted. missing_message means the lead has neither a message nor an email and was not claimed or sent. Invalid profiles are isolated per lead. Inspect each result. No automatic retries.
         '422':
           description: Invalid request fields
         '404':
@@ -4069,6 +4073,25 @@ paths:
       responses:
         '200':
           description: data contains enrollments, total, page, limit. Stored statuses are submitting, accepted, rejected or uncertain.
+
+  /api/campaigns/{id}/linkedin/lead-statuses:
+    get:
+      tags: [Campaigns]
+      security: [{ bearerAuth: [] }]
+      summary: Look up Linked Helper enrollment status and cross-campaign presence for assigned leads
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: campaign_lead_ids
+          required: true
+          schema: { type: string }
+          description: 1 to 50 comma-separated campaign_lead UUIDs
+      responses:
+        '200':
+          description: data.statuses maps campaign_lead_id to { status, http_status, enrolled_in_other_campaign }.
 
   /api/campaigns/linkedin-status:
     get:

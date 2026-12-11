@@ -1,15 +1,31 @@
 const db = require('../config/supabase');
 const AppError = require('../utils/AppError');
+const logger = require('../utils/logger');
 const client = require('./linkedHelperClient');
 
-async function owner(userId, campaignId) {
+async function owner(userId, campaignId, columns = 'id') {
   const { data, error } = await db
     .from('campaigns')
-    .select('id')
+    .select(columns)
     .eq('id', campaignId)
     .eq('user_id', userId)
     .single();
   if (error || !data) throw new AppError('Campaign not found.', 404);
+  return data;
+}
+// Same precedence as email sending: campaign sender fields win, then the account profile.
+async function senderFor(userId, campaign) {
+  const { data } = await db
+    .from('users')
+    .select('name,address,contact')
+    .eq('id', userId)
+    .maybeSingle();
+  const pick = (...values) => values.map((v) => String(v ?? '').trim()).find(Boolean) || null;
+  return {
+    sender_display_name: pick(campaign.sender_display_name, data?.name),
+    sender_address: pick(campaign.sender_address, data?.address),
+    sender_phone: pick(campaign.sender_phone, data?.contact),
+  };
 }
 function check(error) {
   if (error) throw new AppError('Linked Helper storage operation failed.', 500);
@@ -41,7 +57,11 @@ async function configure(userId, campaignId, webhook) {
   return { configured: true };
 }
 async function enrollLeads(userId, campaignId, leads) {
-  await owner(userId, campaignId);
+  const campaign = await owner(
+    userId,
+    campaignId,
+    'id,sender_display_name,sender_address,sender_phone'
+  );
   const { data: config, error: configError } = await db
     .from('linked_helper_campaigns')
     .select('webhook_encrypted')
@@ -54,7 +74,7 @@ async function enrollLeads(userId, campaignId, leads) {
   const ids = leads.map((l) => l.campaign_lead_id);
   const { data: rows, error } = await db
     .from('campaign_leads')
-    .select('id,lead_data_id')
+    .select('id,lead_data_id,mail_template')
     .eq('campaign_id', campaignId)
     .eq('user_id', userId)
     .in('id', ids);
@@ -69,12 +89,19 @@ async function enrollLeads(userId, campaignId, leads) {
       rows.map((l) => l.lead_data_id)
     );
   check(profileError);
+  // A lead without its own message is sent the body of its (possibly edited) email instead.
+  const needsMailText = leads.some((lead) => !String(lead.message ?? '').trim());
+  const sender = needsMailText ? await senderFor(userId, campaign) : null;
   // Ownership is batch-validated above; invalid profile URLs are isolated per lead.
   const prepared = leads.map((lead) => {
     const row = rows.find((r) => r.id === lead.campaign_lead_id);
     const profile = profiles.find((p) => String(p.id) === String(row.lead_data_id));
+    const message =
+      String(lead.message ?? '').trim() ||
+      client.messageFromMailTemplate(row.mail_template, sender);
+    const subject = client.subjectFromMailTemplate(row.mail_template);
     try {
-      return { ...lead, profile_url: client.profileUrl(profile?.linkedin) };
+      return { ...lead, message, subject, profile_url: client.profileUrl(profile?.linkedin) };
     } catch (err) {
       if (err.statusCode !== 400) throw err;
       return { ...lead, invalid: true };
@@ -82,12 +109,34 @@ async function enrollLeads(userId, campaignId, leads) {
   });
   const results = [];
   const seenProfiles = new Set();
+  let rateLimited = null;
   for (const lead of prepared) {
     if (lead.invalid) {
       results.push({
         campaign_lead_id: lead.campaign_lead_id,
         status: 'invalid',
-        message: 'Add a valid HTTPS LinkedIn profile URL before retrying.',
+        message: 'Add a valid LinkedIn profile URL before retrying.',
+      });
+      continue;
+    }
+    if (!lead.message) {
+      // Nothing to send: no claim and no provider request, so the lead can be enrolled later.
+      results.push({
+        campaign_lead_id: lead.campaign_lead_id,
+        status: 'missing_message',
+        message: 'Generate or edit this lead’s email, or write a LinkedIn message, then try again.',
+      });
+      continue;
+    }
+    if (rateLimited) {
+      results.push({
+        campaign_lead_id: lead.campaign_lead_id,
+        status: 'rate_limited',
+        http_status: 429,
+        ...(rateLimited.retry_after_seconds != null
+          ? { retry_after_seconds: rateLimited.retry_after_seconds }
+          : {}),
+        message: rateLimited.message,
       });
       continue;
     }
@@ -135,14 +184,53 @@ async function enrollLeads(userId, campaignId, leads) {
       continue;
     }
     check(claimError);
-    const outcome = await client.enroll(webhook, lead.profile_url, lead.message);
+    const outcome = await client.enroll(webhook, lead.profile_url, lead.message, undefined, {
+      subject: lead.subject,
+    });
     const { error: updateError } = await db
       .from('linked_helper_enrollments')
-      .update({ ...outcome, updated_at: new Date().toISOString() })
+      .update({
+        status: outcome.status,
+        http_status: outcome.http_status ?? null,
+        updated_at: new Date().toISOString(),
+      })
       .eq('id', claim.id)
       .eq('user_id', userId);
-    check(updateError);
-    results.push({ campaign_lead_id: lead.campaign_lead_id, ...outcome });
+    if (updateError) {
+      logger.error('Linked Helper enrollment status persistence failed', {
+        campaignId,
+        campaignLeadId: lead.campaign_lead_id,
+        error: updateError.message || updateError.code || 'storage_error',
+      });
+      results.push({
+        campaign_lead_id: lead.campaign_lead_id,
+        status: 'uncertain',
+        http_status: outcome.http_status ?? null,
+        message: 'Enrollment status could not be saved; check Linked Helper before retrying.',
+      });
+      continue;
+    }
+    if (outcome.rate_limited) {
+      const retrySeconds = outcome.retry_after_seconds;
+      const message =
+        retrySeconds != null
+          ? `Linked Helper rate limit reached (HTTP 429). Wait ${retrySeconds}s before retrying.`
+          : 'Linked Helper rate limit reached (HTTP 429). Wait before retrying.';
+      rateLimited = { retry_after_seconds: retrySeconds ?? null, message };
+      results.push({
+        campaign_lead_id: lead.campaign_lead_id,
+        status: 'rate_limited',
+        http_status: 429,
+        ...(retrySeconds != null ? { retry_after_seconds: retrySeconds } : {}),
+        message,
+      });
+      continue;
+    }
+    results.push({
+      campaign_lead_id: lead.campaign_lead_id,
+      status: outcome.status,
+      http_status: outcome.http_status ?? null,
+    });
   }
   return { results };
 }
@@ -158,6 +246,80 @@ async function listEnrollments(userId, campaignId, page, limit) {
   check(error);
   return { enrollments: data, total: count, page, limit };
 }
+async function leadStatuses(userId, campaignId, campaignLeadIds) {
+  await owner(userId, campaignId);
+  const uniqueIds = [...new Set(campaignLeadIds)];
+  if (!uniqueIds.length) return { statuses: {} };
+  const { data: rows, error } = await db
+    .from('campaign_leads')
+    .select('id,lead_data_id')
+    .eq('campaign_id', campaignId)
+    .eq('user_id', userId)
+    .in('id', uniqueIds);
+  check(error);
+  const leadDataIds = [...new Set((rows || []).map((r) => r.lead_data_id).filter(Boolean))];
+  let profiles = [];
+  if (leadDataIds.length) {
+    const { data: profileRows, error: profileError } = await db
+      .from('leads_data')
+      .select('id,linkedin')
+      .in('id', leadDataIds);
+    check(profileError);
+    profiles = profileRows || [];
+  }
+  const normalizedByLeadId = new Map();
+  const normalizedUrls = new Set();
+  for (const row of rows || []) {
+    const profile = profiles.find((p) => String(p.id) === String(row.lead_data_id));
+    try {
+      const normalized = client.profileUrl(profile?.linkedin);
+      normalizedByLeadId.set(row.id, normalized);
+      normalizedUrls.add(normalized);
+    } catch {
+      normalizedByLeadId.set(row.id, null);
+    }
+  }
+  const { data: byLeadRows, error: byLeadErr } = await db
+    .from('linked_helper_enrollments')
+    .select('campaign_id,campaign_lead_id,profile_url,status,http_status,updated_at')
+    .eq('user_id', userId)
+    .eq('campaign_id', campaignId)
+    .in('campaign_lead_id', uniqueIds);
+  check(byLeadErr);
+  let byProfileRows = [];
+  if (normalizedUrls.size) {
+    const { data: profileEnrollments, error: byProfileErr } = await db
+      .from('linked_helper_enrollments')
+      .select('campaign_id,campaign_lead_id,profile_url,status,http_status,updated_at')
+      .eq('user_id', userId)
+      .in('profile_url', [...normalizedUrls]);
+    check(byProfileErr);
+    byProfileRows = profileEnrollments || [];
+  }
+  const statuses = {};
+  for (const row of rows || []) {
+    const profileUrl = normalizedByLeadId.get(row.id);
+    const current =
+      (byLeadRows || []).find((e) => e.campaign_lead_id === row.id) ||
+      (profileUrl
+        ? byProfileRows.find((e) => e.campaign_id === campaignId && e.profile_url === profileUrl)
+        : null) ||
+      null;
+    const enrolledInOtherCampaign = Boolean(
+      profileUrl &&
+      byProfileRows.some(
+        (e) =>
+          e.campaign_id !== campaignId && e.profile_url === profileUrl && e.status !== 'rejected'
+      )
+    );
+    statuses[row.id] = {
+      status: current?.status || null,
+      http_status: current?.http_status ?? null,
+      enrolled_in_other_campaign: enrolledInOtherCampaign,
+    };
+  }
+  return { statuses };
+}
 async function connectionSummary(userId) {
   const { count, error } = await db
     .from('linked_helper_campaigns')
@@ -166,4 +328,11 @@ async function connectionSummary(userId) {
   check(error);
   return { configured_campaigns: count || 0, workflow_status: 'unverified' };
 }
-module.exports = { connectionSummary, configuration, configure, enrollLeads, listEnrollments };
+module.exports = {
+  connectionSummary,
+  configuration,
+  configure,
+  enrollLeads,
+  listEnrollments,
+  leadStatuses,
+};
