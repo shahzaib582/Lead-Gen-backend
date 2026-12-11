@@ -99,11 +99,25 @@ async function loadExistingSlugs() {
   return slugs;
 }
 
-async function insertRow(payload) {
-  let { error } = await supabase.from('leads_data').insert(payload);
+const BATCH_SIZE = Number(process.env.SC_INGEST_BATCH_SIZE || 500);
+
+function chunk(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+// Insert a batch of rows in a single request (one round-trip instead of one
+// per row). Transparently retries the batch without optional columns if the
+// schema is older.
+async function insertBatch(rows) {
+  let { error } = await supabase.from('leads_data').insert(rows);
   if (error && isUnknownColumnError(error)) {
-    const trimmed = { ...payload };
-    for (const c of OPTIONAL_COLUMNS) delete trimmed[c];
+    const trimmed = rows.map((row) => {
+      const next = { ...row };
+      for (const c of OPTIONAL_COLUMNS) delete next[c];
+      return next;
+    });
     ({ error } = await supabase.from('leads_data').insert(trimmed));
   }
   if (error) throw new Error(error.message);
@@ -153,13 +167,23 @@ async function main() {
 
   let inserted = 0;
   let failed = 0;
-  for (const row of toInsert) {
+  for (const batch of chunk(toInsert, BATCH_SIZE)) {
     try {
-      await insertRow(row);
-      inserted += 1;
-    } catch (err) {
-      failed += 1;
-      logger.error(`[sc-ingest] insert failed for ${row.company}: ${err.message}`);
+      await insertBatch(batch);
+      inserted += batch.length;
+    } catch (batchErr) {
+      // A failed batch is usually one bad row — fall back to row-by-row so the
+      // rest still land and we can report exactly which row failed.
+      logger.warn(`[sc-ingest] batch insert failed (${batchErr.message}); retrying row-by-row`);
+      for (const row of batch) {
+        try {
+          await insertBatch([row]);
+          inserted += 1;
+        } catch (rowErr) {
+          failed += 1;
+          logger.error(`[sc-ingest] insert failed for ${row.company}: ${rowErr.message}`);
+        }
+      }
     }
   }
   console.log(`\n✅ COMMIT done — inserted ${inserted}, skipped ${skippedExisting}, failed ${failed}\n`);
