@@ -11,8 +11,14 @@ const { applyLeadSourceFilter, shuffleInPlace } = require('./leadPoolQuery');
 
 const VALID_STATUSES = ['pending', 'template_generated', 'sent', 'failed', 'skipped'];
 
-/** Campaign must be out of draft before leads can be assigned (bulk / auto-assign). */
-const LEAD_ADD_CAMPAIGN_STATUSES = ['active', 'paused', 'completed'];
+/**
+ * Leads can be assigned in any non-terminal workflow state, including draft —
+ * building the lead list is the whole point of a draft. Sending stays safely
+ * gated elsewhere: the pipeline only auto-enqueues when a campaign is
+ * active + auto (see shouldAutoEnqueuePipeline), so adding leads to a draft
+ * never sends anything.
+ */
+const LEAD_ADD_CAMPAIGN_STATUSES = ['draft', 'active', 'paused', 'completed'];
 
 function uniqueExcludedLeadDataIds(rows) {
   const ids = (rows || []).map((r) => parseLeadDataId(r.lead_data_id)).filter((v) => v != null);
@@ -45,6 +51,35 @@ async function fetchLeadsDataMap(leadDataIds) {
     map.set(String(row.id), row);
   }
   return map;
+}
+
+/**
+ * C5: never let a lead with an invalid (unsendable) email into a campaign.
+ * Enforced server-side so it holds even if a client bypasses the UI guard.
+ */
+async function assertLeadsAreSendable(leadDataIds) {
+  const parsedIds = [...new Set((leadDataIds || []).map(parseLeadDataId).filter((v) => v != null))];
+  if (parsedIds.length === 0) return;
+
+  const { data: rows, error } = await supabase
+    .from('leads_data')
+    .select('id, emailStatus')
+    .in('id', parsedIds);
+
+  if (error) {
+    throw new AppError('Failed to verify lead email status.', 500);
+  }
+
+  const invalidCount = (rows || []).filter(
+    (r) => String(r.emailStatus ?? '').trim().toLowerCase() === 'invalid'
+  ).length;
+
+  if (invalidCount > 0) {
+    throw new AppError(
+      `Cannot add ${invalidCount} lead${invalidCount === 1 ? '' : 's'} with an invalid email address. Remove them and try again.`,
+      400
+    );
+  }
 }
 
 function enrichCampaignLeadRow(campaignLead, leadsDataMap) {
@@ -122,6 +157,8 @@ async function bulkAddLeadsToCampaign(userId, campaignId, leads) {
 
   const { assertCanAddLeadsToCampaign } = require('./planLimitService');
   await assertCanAddLeadsToCampaign(userId, campaignId, leads.length);
+
+  await assertLeadsAreSendable(leads.map((l) => l.lead_data_id));
 
   const rows = leads.map((l) => ({
     user_id: userId,
